@@ -100,6 +100,7 @@ The demo runs on a limited budget funded by the author. Each person gets 5 looku
 ## Known limits
 
 - **Gmail only.** It uses Composio's Gmail connection. Outlook, Yahoo and iCloud are not supported.
+- **Drafts expire after 30 minutes.** If `SEND EMAIL` does not send, text "show me the draft again", then `SEND EMAIL`.
 - **No email is guaranteed.** Lookups use Monid's free lookup and Apollo. When both miss, the agent says so and suggests another link or a name search.
 - **Hit rate is not measured.** An early test used ContactOut, which is no longer in the agent. The current free lookup plus Apollo setup has been checked on a handful of lookups, not at scale.
 - **Consent screen.** Google's screen is branded Composio and lists extra items such as date of birth. Only the Gmail read and send box is needed. If someone skips it, Composio still reports a successful connection, so InReach runs a read-only Gmail check, detects the refusal, and sends a fresh link. This was tested with a second Google account, including the retry.
