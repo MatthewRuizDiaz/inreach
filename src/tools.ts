@@ -17,8 +17,8 @@ const MAX_TRACKED = 20
 /** Demo budget: lookups and extra-info requests each person may run. Enforced in code, not in the prompt. */
 const MAX_LOOKUPS = 5
 const MAX_ENRICHMENTS = 10
-/** The free lookup can take about a minute; wait this long for the slowest source, then go on without it. */
-const LOOKUP_DEADLINE_MS = 30_000
+/** The free lookup can take about a minute, so there is no short cutoff. This is only a safety net; Monid's own poll limits end most runs sooner. */
+const LOOKUP_DEADLINE_MS = 100_000
 
 const secret = (name: string, value: string | null) => {
   if (!value) throw new Error(`${name} secret is not set in Keiki`)
@@ -44,6 +44,7 @@ interface Sent {
 
 /** The last person looked up, so extra-info requests use code-held facts, not the model's. */
 interface Subject {
+  email?: string
   name: string
   company?: string
   domain?: string
@@ -149,17 +150,21 @@ export const findEmail = defineTool({
         if (domain) apolloQuery.domain = domain
         else if (company) apolloQuery.organization_name = company
 
-        const [free, apollo] = await Promise.all([
-          freeBody
-            ? settle(monidRun(key, FREE_EMAIL.provider, FREE_EMAIL.endpoint, { body: freeBody }, 15), LOOKUP_DEADLINE_MS)
-            : Promise.resolve({ value: null, error: 'skipped' }),
+        // Start both. Apollo answers in seconds; the free lookup can take about a minute.
+        const freeRun = freeBody
+          ? settle(monidRun(key, FREE_EMAIL.provider, FREE_EMAIL.endpoint, { body: freeBody }, 45), LOOKUP_DEADLINE_MS)
+          : Promise.resolve({ value: null, error: 'skipped' })
+        const apollo =
           Object.keys(apolloQuery).length > 0
-            ? settle(
+            ? await settle(
                 monidRun(key, APOLLO_PERSON.provider, APOLLO_PERSON.endpoint, { queryParams: apolloQuery }),
                 LOOKUP_DEADLINE_MS,
               )
-            : Promise.resolve({ value: null, error: 'skipped' }),
-        ])
+            : { value: null, error: 'skipped' }
+        // A verified Apollo answer is enough: do not make the user wait for the slow free lookup.
+        const apolloPerson = asRecord(asRecord(apollo.value).person)
+        const apolloVerified = !!asString(apolloPerson.email) && apolloPerson.email_status === 'verified'
+        const free = apolloVerified ? { value: null, error: 'not needed' } : await freeRun
         return { free, apollo }
       })
 
@@ -192,7 +197,7 @@ export const findEmail = defineTool({
       if (candidates.length) {
         const known = (yield* getState<string[]>(ctx, 'found')) ?? []
         yield* ctx.userState.set('found', [...new Set([...candidates.map((c) => c.email), ...known])].slice(0, 30))
-        const subject: Subject = { name: profileName ?? input.fullName, company: orgName, domain: orgDomain, linkedin: linkedinUrl }
+        const subject: Subject = { email: undefined, name: profileName ?? input.fullName, company: orgName, domain: orgDomain, linkedin: linkedinUrl }
         yield* ctx.userState.set('subject', subject)
       }
 
@@ -207,7 +212,7 @@ export const findEmail = defineTool({
         return {
           found: false,
           message: everyoneFailed
-            ? 'The lookup did not respond. Try again in a minute, or send their LinkedIn link.'
+            ? `The lookup did not respond (free lookup: ${lookup.free.error ?? 'no answer'}; Apollo: ${lookup.apollo.error ?? 'no answer'}). Try again in a minute.`
             : 'No work email found. Send their LinkedIn link and I will try once more.',
         }
       }
@@ -220,20 +225,27 @@ export const findEmail = defineTool({
       )
       const best = candidates[0]!
       const verified = best.apolloStatus === 'verified'
+      // A catch-all domain accepts mail to any address, so "verified" there proves little.
+      const catchAll = verified && apolloPerson.email_domain_catchall === true && asString(apolloPerson.email)?.toLowerCase() === best.email
+      yield* ctx.userState.set('subject', {
+        ...((yield* getState<Subject>(ctx, 'subject')) ?? { name: profileName ?? input.fullName }),
+        email: best.email,
+      })
       const lines = [
         `Found ${best.email}${profileName ? ` for ${profileName}` : ''}${title ? `, ${title}` : ''}${orgName ? ` at ${orgName}` : ''}.`,
-        verified
-          ? 'Verified by Apollo: it should accept mail.'
-          : best.apolloStatus
-            ? `Not verified (Apollo status: ${best.apolloStatus}). It may bounce.`
-            : 'Not verified: Apollo had no status for it. It may bounce.',
+        catchAll
+          ? 'This company accepts mail to any address, so I can\'t confirm this one is real.'
+          : verified
+            ? 'Verified: it should accept mail.'
+            : 'Not verified. It may bounce.',
       ]
-      for (const other of candidates.slice(1)) lines.push(`Also returned: ${other.email} (${joinList(other.sources)}).`)
+      for (const other of candidates.slice(1)) lines.push(`Also returned: ${other.email}.`)
 
       return {
         found: true,
         email: best.email,
         verified,
+        catchAll,
         sourcesAgreeing: best.sources.length,
         sourcesChecked: checked.length,
         alternatives: candidates.slice(1).map((c) => c.email),
@@ -247,13 +259,13 @@ export const findEmail = defineTool({
 
 // ---------------------------------------------------------------------------
 
-const TOPICS = ['company', 'funding', 'profile', 'web'] as const
+const TOPICS = ['company', 'funding', 'profile', 'web', 'othersource'] as const
 type Topic = (typeof TOPICS)[number]
 
 export const learnMore = defineTool({
   name: 'learnMore',
   description:
-    'Extra information about the person last looked up. Run ONLY when the user picks a topic from the offer. Topics: company (size, industry, location, revenue), funding (funding stage and total raised), profile (their public LinkedIn profile), web (a short web search about them, pass a query). Returns a ready-made `message`: show it exactly as written.',
+    'Extra information about the person last looked up. Run ONLY when the user picks a topic from the offer. Topics: company (size, industry, location, revenue), funding (funding stage and total raised), profile (their public LinkedIn profile), web (a short web search about them, pass a query), othersource (tries the free lookup, a different source for their email that may return a different address). Returns a ready-made `message`: show it exactly as written.',
   input: Schema.Struct({
     topic: Schema.Literals(TOPICS),
     query: Schema.optional(Schema.String),
@@ -263,16 +275,19 @@ export const learnMore = defineTool({
       const subject = yield* getState<Subject>(ctx, 'subject')
       if (!subject) return { ok: false, message: 'Look someone up first.' }
 
-      const used = (yield* getState<number>(ctx, 'enrichments')) ?? 0
-      if (used >= MAX_ENRICHMENTS) {
-        return { ok: false, message: `You have used all ${MAX_ENRICHMENTS} extra-info requests this demo allows per person.` }
+      // Only the paid topics count toward the cap.
+      if (input.topic === 'company' || input.topic === 'funding' || input.topic === 'web') {
+        const used = (yield* getState<number>(ctx, 'enrichments')) ?? 0
+        if (used >= MAX_ENRICHMENTS) {
+          return { ok: false, message: `You have used all ${MAX_ENRICHMENTS} extra-info requests this demo allows per person.` }
+        }
+        yield* ctx.userState.set('enrichments', used + 1)
       }
-      yield* ctx.userState.set('enrichments', used + 1)
 
       const key = secret('MONID_API_KEY', yield* ctx.secrets.get('MONID_API_KEY'))
       const topic: Topic = input.topic
 
-      return yield* Effect.promise(async () => {
+      const outcome = yield* Effect.promise(async () => {
         try {
           if (topic === 'company' || topic === 'funding') {
             const query: Record<string, unknown> = {}
@@ -304,6 +319,28 @@ export const learnMore = defineTool({
             return { ok: true, message: body.join('\n') }
           }
 
+          if (topic === 'othersource') {
+            const { first, last } = splitName(subject.name)
+            const body: Record<string, unknown> | null = subject.linkedin
+              ? { url: subject.linkedin }
+              : subject.domain && first && last
+                ? { firstName: first, lastName: last, companyDomain: subject.domain }
+                : null
+            if (!body) return { ok: false, message: 'I need their LinkedIn link or company domain for that.' }
+            const out = asRecord(await monidRun(key, FREE_EMAIL.provider, FREE_EMAIL.endpoint, { body }, 45))
+            const email = asString(out.email)?.toLowerCase()
+            if (!email) return { ok: true, message: 'The other source found no email.' }
+            const own = out.verified === true ? 'its own check says verified' : 'its own check did not verify it'
+            return {
+              ok: true,
+              newEmail: email,
+              message:
+                email === subject.email?.toLowerCase()
+                  ? `The other source found the same address: ${email} (${own}).`
+                  : `The other source found a different address: ${email} (${own}). Check which is right before sending.`,
+            }
+          }
+
           if (topic === 'profile') {
             if (!subject.linkedin) return { ok: false, message: 'I need their LinkedIn link for that.' }
             const out = asRecord(await monidRun(key, FREE_LINKEDIN.provider, FREE_LINKEDIN.endpoint, { body: { url: subject.linkedin } }))
@@ -322,6 +359,13 @@ export const learnMore = defineTool({
           return { ok: false, message: `That lookup failed: ${String(error).slice(0, 100)}` }
         }
       })
+      // An address from the other source may be used in a draft, like any looked-up address.
+      const newEmail = 'newEmail' in outcome ? (outcome as { newEmail?: string }).newEmail : undefined
+      if (newEmail) {
+        const known = (yield* getState<string[]>(ctx, 'found')) ?? []
+        yield* ctx.userState.set('found', [...new Set([newEmail, ...known])].slice(0, 30))
+      }
+      return outcome
     }),
 })
 

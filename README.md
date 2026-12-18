@@ -76,7 +76,7 @@ Tools run on Keiki's cloud, so both keys are passed as Keiki secrets and read wi
 | `sft /free/linkedin/enrich` | "profile" extra info, only when the user asks | free |
 | `exa /search` | "web" extra info, only when the user asks | about $0.004 |
 
-`findEmail` runs the two email sources at once, waits up to 30 seconds, and tells the user the verified status and any other address a source returned. Apollo's `email_status` is the verification. ContactOut was removed: it was 86% of test spend, and its `/v1/email/verify` returned "out of credits".
+`findEmail` starts both email sources at once. If Apollo returns a verified address it answers right away; otherwise it waits for the free lookup, which can take about a minute. It tells the user the verified status and any other address a source returned. Apollo's `email_status` is the verification. ContactOut was removed: it was 86% of test spend, and its `/v1/email/verify` returned "out of credits".
 
 ## LinkedIn first
 
