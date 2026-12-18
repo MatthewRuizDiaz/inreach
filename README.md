@@ -31,6 +31,10 @@ sequenceDiagram
   K-->>U: Sent to jane.doe@example.edu
 ```
 
+## Next-step menu
+
+After a lookup and after each extra-info reply, code appends a numbered menu (company, funding, profile, web, another source, write the email). Profile and web replies are formatted by code, not summarized by the model.
+
 ## Deterministic parts
 
 Tool results carry a ready-made `message` that the agent shows verbatim. Code, not the model, writes the lookup summary, the four email templates (the user's own words fill the blanks), and the sent confirmation, which echoes the exact subject and body.

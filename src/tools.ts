@@ -20,6 +20,15 @@ const MAX_ENRICHMENTS = 10
 /** The free lookup can take about a minute, so there is no short cutoff. This is only a safety net; Monid's own poll limits end most runs sooner. */
 const LOOKUP_DEADLINE_MS = 100_000
 
+/** Shown after a lookup and after each extra-info reply. Code writes it, so it is always worded the same. */
+const NEXT_MENU = `What next? Reply with a number:
+1 Company info
+2 Funding info
+3 Their LinkedIn profile
+4 Web search
+5 Try another source for the email
+6 Write the email`
+
 const secret = (name: string, value: string | null) => {
   if (!value) throw new Error(`${name} secret is not set in Keiki`)
   return value
@@ -240,6 +249,7 @@ export const findEmail = defineTool({
             : 'Not verified. It may bounce.',
       ]
       for (const other of candidates.slice(1)) lines.push(`Also returned: ${other.email}.`)
+      lines.push('', NEXT_MENU)
 
       return {
         found: true,
@@ -344,16 +354,29 @@ export const learnMore = defineTool({
           if (topic === 'profile') {
             if (!subject.linkedin) return { ok: false, message: 'I need their LinkedIn link for that.' }
             const out = asRecord(await monidRun(key, FREE_LINKEDIN.provider, FREE_LINKEDIN.endpoint, { body: { url: subject.linkedin } }))
-            const text = JSON.stringify(out)
-            return { ok: true, message: `Public LinkedIn profile (raw, use only what it says): ${text.slice(0, 1200)}` }
+            const skills = (Array.isArray(out.skills) ? out.skills : [])
+              .map((x) => (typeof x === 'string' ? x : asString(asRecord(x).name)))
+              .filter((x): x is string => !!x)
+              .slice(0, 5)
+            const lines = [
+              asString(out.name),
+              asString(out.headline),
+              asString(out.title) && asString(out.company) ? `Now: ${asString(out.title)} at ${asString(out.company)}` : null,
+              asString(out.location) ? `Location: ${asString(out.location)}` : null,
+              asString(out.bio) ? `About: ${asString(out.bio)!.slice(0, 300)}` : null,
+              skills.length ? `Skills: ${skills.join(', ')}` : null,
+            ].filter((l): l is string => !!l)
+            return { ok: true, message: lines.length ? lines.join('\n') : 'Their public profile had no details.' }
           }
 
           const q = asString(input.query) ?? `${subject.name} ${subject.company ?? ''}`.trim()
           const out = (await monidRun(key, WEB.provider, WEB.endpoint, {
             body: { query: q, type: 'instant', numResults: 3, contents: { highlights: true } },
           })) as { results?: { title?: string; url?: string; highlights?: string[] }[] } | undefined
-          const items = (out?.results ?? []).map((r) => `${r.title ?? ''} (${r.url ?? ''}): ${(r.highlights ?? []).join(' ').slice(0, 300)}`)
-          return { ok: true, message: items.length ? items.join('\n') : 'Nothing useful found.' }
+          const items = (out?.results ?? [])
+            .filter((r) => r.title && r.url)
+            .map((r) => `${r.title}\n${r.url}`)
+          return { ok: true, message: items.length ? items.join('\n\n') : 'Nothing useful found.' }
         } catch (error) {
           // A miss from a provider is often free; do not guess, just say it failed.
           return { ok: false, message: `That lookup failed: ${String(error).slice(0, 100)}` }
@@ -365,7 +388,8 @@ export const learnMore = defineTool({
         const known = (yield* getState<string[]>(ctx, 'found')) ?? []
         yield* ctx.userState.set('found', [...new Set([newEmail, ...known])].slice(0, 30))
       }
-      return outcome
+      const base = outcome as { ok: boolean; message: string }
+      return { ...outcome, message: `${base.message}\n\n${NEXT_MENU}` }
     }),
 })
 
@@ -419,7 +443,7 @@ const TEMPLATES: Record<number, Template> = {
       why: 'why they would care to talk to you, one sentence',
       question: 'a small question they can answer in a line',
     },
-    build: (v, first) => `Hi ${first},\n\n${v.opener}\n\n${v.why}\n\n${v.question}`,
+    build: (v, first) => `Hi ${first},\n\n${end(v.opener!, '.')}\n\n${end(v.why!, '.')}\n\n${end(v.question!, '?')}`,
   },
   2: {
     subject: 'Could I ask for your advice?',
@@ -429,7 +453,7 @@ const TEMPLATES: Record<number, Template> = {
       question: 'your specific question',
     },
     build: (v, first) =>
-      `Hi ${first},\n\nI am ${v.who}\n\n${v.working}\n\nCould I get 15 minutes, or even a few lines by email, on ${v.question}`,
+      `Hi ${first},\n\nI am ${end(v.who!, '.')}\n\n${end(v.working!, '.')}\n\nCould I get 15 minutes, or even a few lines by email, on ${end(v.question!, '?')}`,
   },
   3: {
     subject: 'A quick idea',
@@ -438,7 +462,7 @@ const TEMPLATES: Record<number, Template> = {
       result: 'the result it gives people like them',
       proof: 'one proof point',
     },
-    build: (v, first) => `Hi ${first},\n\n${v.offer}\n\n${v.result}\n\n${v.proof}\n\nWorth a short call?`,
+    build: (v, first) => `Hi ${first},\n\n${end(v.offer!, '.')}\n\n${end(v.result!, '.')}\n\n${end(v.proof!, '.')}\n\nWorth a short call?`,
   },
   4: {
     subject: 'Could you point me to the right person?',
@@ -447,9 +471,12 @@ const TEMPLATES: Record<number, Template> = {
       target: 'the person or role you hope to reach',
     },
     build: (v, first) =>
-      `Hi ${first},\n\n${v.who}\n\nI am hoping to reach ${v.target}\n\nWould you be willing to introduce me, or point me to the right person?`,
+      `Hi ${first},\n\n${end(v.who!, '.')}\n\nI am hoping to reach ${end(v.target!, '.')}\n\nWould you be willing to introduce me, or point me to the right person?`,
   },
 }
+
+/** End a blank with exactly one terminal mark, whatever the user typed. */
+const end = (text: string, mark: '.' | '?') => `${text.replace(/[.!?…\s]+$/g, '')}${mark}`
 
 const MAX_WORDS = 120
 
@@ -463,7 +490,6 @@ export const draftEmail = defineTool({
     senderName: Schema.String,
     template: Schema.Number,
     blanks: Schema.Record(Schema.String, Schema.String),
-    subject: Schema.optional(Schema.String),
   }),
   execute: (input, ctx) =>
     Effect.gen(function* () {
@@ -490,7 +516,7 @@ export const draftEmail = defineTool({
       const words = body.split(/\s+/).length
       if (words > MAX_WORDS) return { saved: false, reason: `That is ${words} words. Keep the email under ${MAX_WORDS}: ask the user to shorten the blanks.` }
 
-      const subject = asString(input.subject) ?? template.subject
+      const subject = template.subject
       const draft: Draft = { to, subject, body, recipientName: input.recipientName, draftedFor: ctx.channel?.inboundText ?? '', createdAt: Date.now() }
       yield* ctx.userState.set('draft', draft)
       return {
