@@ -64,7 +64,7 @@ The model cannot send an email on its own. `sendEmail` takes no arguments and ch
 | File | What it does |
 | --- | --- |
 | `src/agent.ts` | Agent config, system prompt, sync |
-| `src/tools.ts` | `findEmail`, `background`, `connectGmail`, `draftEmail`, `sendEmail` |
+| `src/tools.ts` | `findEmail`, `learnMore`, `connectGmail`, `draftEmail`, `sendEmail` |
 | `src/composio.ts` | Gmail connect links, connection check, tool execution |
 | `src/monid.ts` | Runs a Monid endpoint and handles slow runs |
 
@@ -80,7 +80,7 @@ Tools run on Keiki's cloud, so both keys are passed as Keiki secrets and read wi
 | `sft /free/linkedin/enrich` | "profile" extra info, only when the user asks | free |
 | `exa /search` | "web" extra info, only when the user asks | about $0.004 |
 
-`findEmail` starts both email sources at once. If Apollo returns a verified address it answers right away; otherwise it waits for the free lookup, which can take about a minute. It tells the user the verified status and any other address a source returned. Apollo's `email_status` is the verification. ContactOut was removed: it was 86% of test spend, and its `/v1/email/verify` returned "out of credits".
+`findEmail` starts both email sources at once. If Apollo returns a verified address it answers right away; otherwise it waits for the free lookup, which can take about a minute. It tells the user the verified status and any other address a source returned. Apollo's `email_status` is the verification.
 
 ## LinkedIn first
 
@@ -100,9 +100,9 @@ The demo runs on a limited budget funded by the author. Each person gets 5 looku
 ## Known limits
 
 - **Gmail only.** It uses Composio's Gmail connection. Outlook, Yahoo and iCloud are not supported.
-- **Drafts expire after 30 minutes.** If `SEND EMAIL` does not send, text "show me the draft again", then `SEND EMAIL`.
+- **Drafts expire after 30 minutes.** If `SEND EMAIL` does not send, ask for the email to be drafted again, then text `SEND EMAIL`.
 - **No email is guaranteed.** Lookups use Monid's free lookup and Apollo. When both miss, the agent says so and suggests another link or a name search.
-- **Hit rate is not measured.** An early test used ContactOut, which is no longer in the agent. The current free lookup plus Apollo setup has been checked on a handful of lookups, not at scale.
+- **Hit rate is not measured.** The free lookup plus Apollo has been checked on a handful of lookups, not at scale.
 - **Consent screen.** Google's screen is branded Composio and lists extra items such as date of birth. Only the Gmail read and send box is needed. If someone skips it, Composio still reports a successful connection, so InReach runs a read-only Gmail check, detects the refusal, and sends a fresh link. This was tested with a second Google account, including the retry.
 - **First message only.** No reply tracking and no follow-ups. Continue in your inbox.
 - **Shared number.** Keiki's shared line lets the agent reply only after you message it, so it cannot text you first.
