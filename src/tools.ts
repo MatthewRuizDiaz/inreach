@@ -15,8 +15,8 @@ const DUPLICATE_WINDOW_MS = 10 * 60_000
 const MAX_TRACKED = 20
 
 /** Demo budget: lookups and extra-info requests each person may run. Enforced in code, not in the prompt. */
-const MAX_LOOKUPS = 5
-const MAX_ENRICHMENTS = 10
+const MAX_LOOKUPS = 10
+const MAX_ENRICHMENTS = 20
 /** The free lookup can take about a minute, so there is no short cutoff. This is only a safety net; Monid's own poll limits end most runs sooner. */
 const LOOKUP_DEADLINE_MS = 100_000
 

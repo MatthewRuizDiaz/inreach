@@ -88,7 +88,7 @@ A LinkedIn link matches best, so `findEmail` refuses a name-only lookup until th
 
 ## Demo budget
 
-The demo runs on a limited budget funded by the author. Each person gets 5 lookups and 10 extra-info requests, counted per phone number in code. Only people given the agent's join code can use it.
+The demo runs on a limited budget funded by the author. Each person gets 10 lookups and 20 extra-info requests, counted per phone number in code. Only people given the agent's join code can use it.
 
 ## Tested
 
