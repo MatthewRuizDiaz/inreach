@@ -1,6 +1,6 @@
 # InReach
 
-Text a LinkedIn link (or a name and company). InReach finds their work email, helps you fill a short template, and sends the email from your own Gmail. It sends only when you text exactly `SEND EMAIL`.
+Text a LinkedIn link (or a name and company). InReach finds their work email, helps you write a short email from the facts you give it, and sends the email from your own Gmail. It sends only when you text exactly `SEND EMAIL`.
 
 Tagline: Take people out of reach and put them in reach.
 
@@ -63,7 +63,7 @@ The model cannot send an email on its own. `sendEmail` takes no arguments and ch
 
 | File | What it does |
 | --- | --- |
-| `src/agent.ts` | Agent config, system prompt, templates, sync |
+| `src/agent.ts` | Agent config, system prompt, sync |
 | `src/tools.ts` | `findEmail`, `background`, `connectGmail`, `draftEmail`, `sendEmail` |
 | `src/composio.ts` | Gmail connect links, connection check, tool execution |
 | `src/monid.ts` | Runs a Monid endpoint and handles slow runs |
@@ -92,7 +92,7 @@ The demo runs on a limited budget funded by the author. Each person gets 5 looku
 
 ## Tested
 
-- The full flow on the Keiki iMessage line: lookup, menu, template, draft, edit, refusal of "yes", "send", "send email please" and "SEND EMAIL now", then a real send to the author's own address.
+- The full flow on the Keiki iMessage line: lookup, menus, draft, edit, refusal of "yes", "send", "send email please" and "SEND EMAIL now", then a real send to the author's own address.
 - Gmail afterwards showed one sent message, and none to the lookup test address.
 - A made-up name returns no match and asks for a LinkedIn link.
 - Replies took 3 to 16 seconds.

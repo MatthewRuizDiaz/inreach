@@ -430,6 +430,37 @@ export const connectGmail = defineTool({
 // Gemini writes the body in natural prose from what the user said. Code adds the greeting and sign-off,
 // keeps the subject steady across edits, and saves exactly what it shows.
 
+/**
+ * The model sometimes passes the whole email as the body. Remove a greeting line at the very start and a sign-off
+ * ending in the sender's name at the very end, repeatedly, so code can add exactly one of each.
+ */
+const stripWrapper = (text: string, sender: string) => {
+  const lines = text.trim().split('\n').map((l) => l.trimEnd())
+  const blank = (l: string | undefined) => l === undefined || l.trim() === ''
+  const greeting = /^(hi|hello|hey|dear)(\s+[^,.!?\n]{1,40})?[,!]?$/i
+  const closing = /^(thanks|thank you|many thanks|best|best regards|kind regards|regards|sincerely|cheers|warmly)[,!.]?$/i
+  const name = sender.trim().toLowerCase()
+  const senderFirst = name.split(/\s+/)[0] ?? name
+  let changed = true
+  while (changed && lines.length) {
+    changed = false
+    while (lines.length && blank(lines[0])) lines.shift()
+    while (lines.length && blank(lines[lines.length - 1])) lines.pop()
+    if (lines.length > 1 && greeting.test(lines[0]!.trim())) {
+      lines.shift()
+      changed = true
+    }
+    const last = lines[lines.length - 1]?.trim().toLowerCase()
+    if (last !== undefined && (last === name || last === senderFirst)) {
+      lines.pop()
+      while (lines.length && blank(lines[lines.length - 1])) lines.pop()
+      if (lines.length && closing.test(lines[lines.length - 1]!.trim())) lines.pop()
+      changed = true
+    }
+  }
+  return lines.join('\n').trim()
+}
+
 const MAX_WORDS = 150
 const DEFAULT_SUBJECT = 'Quick hello'
 
@@ -456,7 +487,7 @@ export const draftEmail = defineTool({
 
       const first = input.recipientName.trim().split(/\s+/)[0] ?? ''
       const sender = input.senderName.trim()
-      const middle = input.body.trim()
+      const middle = stripWrapper(input.body, input.senderName)
       if (!first || !sender) return { saved: false, reason: 'Need the recipient\'s name and the sender\'s name.' }
       if (!middle) return { saved: false, reason: 'The body is empty. Ask the user what they want to say.' }
 
