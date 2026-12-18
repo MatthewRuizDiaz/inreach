@@ -427,69 +427,22 @@ export const connectGmail = defineTool({
 })
 
 // ---------------------------------------------------------------------------
-// Drafts are built by code from the user's own words. The model supplies the blanks, never the sentences around them.
+// Gemini writes the body in natural prose from what the user said. Code adds the greeting and sign-off,
+// keeps the subject steady across edits, and saves exactly what it shows.
 
-interface Template {
-  subject: string
-  fields: Record<string, string>
-  build: (v: Record<string, string>, first: string) => string
-}
-
-const TEMPLATES: Record<number, Template> = {
-  1: {
-    subject: 'Quick hello',
-    fields: {
-      opener: 'one specific opener: what prompted you to write',
-      why: 'why they would care to talk to you, one sentence',
-      question: 'a small question they can answer in a line',
-    },
-    build: (v, first) => `Hi ${first},\n\n${end(v.opener!, '.')}\n\n${end(v.why!, '.')}\n\n${end(v.question!, '?')}`,
-  },
-  2: {
-    subject: 'Could I ask for your advice?',
-    fields: {
-      who: 'who you are, one line',
-      working: 'what you are working on or trying to decide',
-      question: 'your specific question',
-    },
-    build: (v, first) =>
-      `Hi ${first},\n\nI am ${end(v.who!, '.')}\n\n${end(v.working!, '.')}\n\nCould I get 15 minutes, or even a few lines by email, on ${end(v.question!, '?')}`,
-  },
-  3: {
-    subject: 'A quick idea',
-    fields: {
-      offer: 'what you offer, one line',
-      result: 'the result it gives people like them',
-      proof: 'one proof point',
-    },
-    build: (v, first) => `Hi ${first},\n\n${end(v.offer!, '.')}\n\n${end(v.result!, '.')}\n\n${end(v.proof!, '.')}\n\nWorth a short call?`,
-  },
-  4: {
-    subject: 'Could you point me to the right person?',
-    fields: {
-      who: 'who you are and why you are writing',
-      target: 'the person or role you hope to reach',
-    },
-    build: (v, first) =>
-      `Hi ${first},\n\n${end(v.who!, '.')}\n\nI am hoping to reach ${end(v.target!, '.')}\n\nWould you be willing to introduce me, or point me to the right person?`,
-  },
-}
-
-/** End a blank with exactly one terminal mark, whatever the user typed. */
-const end = (text: string, mark: '.' | '?') => `${text.replace(/[.!?…\s]+$/g, '')}${mark}`
-
-const MAX_WORDS = 120
+const MAX_WORDS = 150
+const DEFAULT_SUBJECT = 'Quick hello'
 
 export const draftEmail = defineTool({
   name: 'draftEmail',
   description:
-    'Save a draft email built from a fixed template and the user\'s own words. This does NOT send it. template: 1 conversation, 2 advice or 15 minutes, 3 pitch, 4 intro. blanks: one entry per blank, using the user\'s own words. Call it again with the new blanks whenever the user asks for changes. Returns `message`: show it to the user exactly as written, character for character.',
+    'Save a draft email. This does NOT send it. Write only the middle of the email in `body`: plain prose using ONLY facts the user gave you or a tool returned. Do not add a greeting or sign-off (code adds "Hi <first name>," and "Thanks, <sender>"). Do not add a question, claim or detail the user did not give. If the user asked to leave something out, leave it out. Pass `subject` on the first draft; later edits keep the saved subject unless you pass a new one the user asked for. Call it again with the full new body whenever the user asks for a change. Returns `message`: show it to the user exactly as written, character for character.',
   input: Schema.Struct({
     to: Schema.String,
     recipientName: Schema.String,
     senderName: Schema.String,
-    template: Schema.Number,
-    blanks: Schema.Record(Schema.String, Schema.String),
+    body: Schema.String,
+    subject: Schema.optional(Schema.String),
   }),
   execute: (input, ctx) =>
     Effect.gen(function* () {
@@ -501,22 +454,20 @@ export const draftEmail = defineTool({
         return { saved: false, reason: 'That address did not come from findEmail or the user. Look the person up first.' }
       }
 
-      const template = TEMPLATES[input.template]
-      if (!template) return { saved: false, reason: 'template must be 1, 2, 3 or 4.' }
-      const missing = Object.entries(template.fields)
-        .filter(([name]) => !asString(input.blanks[name]))
-        .map(([name, label]) => `${name} (${label})`)
-      if (missing.length) return { saved: false, reason: `Missing blanks: ${missing.join('; ')}. Ask the user for them.` }
-
       const first = input.recipientName.trim().split(/\s+/)[0] ?? ''
-      const values = Object.fromEntries(Object.keys(template.fields).map((n) => [n, input.blanks[n]!.trim()]))
       const sender = input.senderName.trim()
+      const middle = input.body.trim()
       if (!first || !sender) return { saved: false, reason: 'Need the recipient\'s name and the sender\'s name.' }
-      const body = `${template.build(values, first)}\n\nThanks,\n${sender}`
-      const words = body.split(/\s+/).length
-      if (words > MAX_WORDS) return { saved: false, reason: `That is ${words} words. Keep the email under ${MAX_WORDS}: ask the user to shorten the blanks.` }
+      if (!middle) return { saved: false, reason: 'The body is empty. Ask the user what they want to say.' }
 
-      const subject = template.subject
+      const body = `Hi ${first},\n\n${middle}\n\nThanks,\n${sender}`
+      const words = body.split(/\s+/).length
+      if (words > MAX_WORDS) {
+        return { saved: false, reason: `That is ${words} words. Keep the email under ${MAX_WORDS}: shorten the body.` }
+      }
+
+      const previous = yield* getState<Draft>(ctx, 'draft')
+      const subject = asString(input.subject) ?? (previous?.to === to ? previous.subject : undefined) ?? DEFAULT_SUBJECT
       const draft: Draft = { to, subject, body, recipientName: input.recipientName, draftedFor: ctx.channel?.inboundText ?? '', createdAt: Date.now() }
       yield* ctx.userState.set('draft', draft)
       return {
