@@ -427,53 +427,18 @@ export const connectGmail = defineTool({
 })
 
 // ---------------------------------------------------------------------------
-// Gemini writes the body in natural prose from what the user said. Code adds the greeting and sign-off,
-// keeps the subject steady across edits, and saves exactly what it shows.
-
-/**
- * The model sometimes passes the whole email as the body. Remove a greeting line at the very start and a sign-off
- * ending in the sender's name at the very end, repeatedly, so code can add exactly one of each.
- */
-const stripWrapper = (text: string, sender: string) => {
-  const lines = text.trim().split('\n').map((l) => l.trimEnd())
-  const blank = (l: string | undefined) => l === undefined || l.trim() === ''
-  const greeting = /^(hi|hello|hey|dear)(\s+[^,.!?\n]{1,40})?[,!]?$/i
-  const closing = /^(thanks|thank you|many thanks|best|best regards|kind regards|regards|sincerely|cheers|warmly)[,!.]?$/i
-  const name = sender.trim().toLowerCase()
-  const senderFirst = name.split(/\s+/)[0] ?? name
-  let changed = true
-  while (changed && lines.length) {
-    changed = false
-    while (lines.length && blank(lines[0])) lines.shift()
-    while (lines.length && blank(lines[lines.length - 1])) lines.pop()
-    if (lines.length > 1 && greeting.test(lines[0]!.trim())) {
-      lines.shift()
-      changed = true
-    }
-    const last = lines[lines.length - 1]?.trim().toLowerCase()
-    if (last !== undefined && (last === name || last === senderFirst)) {
-      lines.pop()
-      while (lines.length && blank(lines[lines.length - 1])) lines.pop()
-      if (lines.length && closing.test(lines[lines.length - 1]!.trim())) lines.pop()
-      changed = true
-    }
-  }
-  return lines.join('\n').trim()
-}
-
-const MAX_WORDS = 150
-const DEFAULT_SUBJECT = 'Quick hello'
+// Gemini writes the whole email. Code only checks the recipient, saves exactly what it is given,
+// and shows that saved text back.
 
 export const draftEmail = defineTool({
   name: 'draftEmail',
   description:
-    'Save a draft email. This does NOT send it. Write only the middle of the email in `body`: plain prose using ONLY facts the user gave you or a tool returned. Do not add a greeting or sign-off (code adds "Hi <first name>," and "Thanks, <sender>"). Do not add a question, claim or detail the user did not give. If the user asked to leave something out, leave it out. Pass `subject` on the first draft; later edits keep the saved subject unless you pass a new one the user asked for. Call it again with the full new body whenever the user asks for a change. Returns `message`: show it to the user exactly as written, character for character.',
+    'Save a draft email. This does NOT send it. Pass the complete email: a short plain `subject` and the full `body` including the greeting and sign-off. Call it again with the complete new subject and body whenever the user asks for a change. Call it once per turn. Returns `message`: show it to the user exactly as written, character for character.',
   input: Schema.Struct({
     to: Schema.String,
     recipientName: Schema.String,
-    senderName: Schema.String,
+    subject: Schema.String,
     body: Schema.String,
-    subject: Schema.optional(Schema.String),
   }),
   execute: (input, ctx) =>
     Effect.gen(function* () {
@@ -485,20 +450,10 @@ export const draftEmail = defineTool({
         return { saved: false, reason: 'That address did not come from findEmail or the user. Look the person up first.' }
       }
 
-      const first = input.recipientName.trim().split(/\s+/)[0] ?? ''
-      const sender = input.senderName.trim()
-      const middle = stripWrapper(input.body, input.senderName)
-      if (!first || !sender) return { saved: false, reason: 'Need the recipient\'s name and the sender\'s name.' }
-      if (!middle) return { saved: false, reason: 'The body is empty. Ask the user what they want to say.' }
+      const subject = input.subject.trim()
+      const body = input.body.trim()
+      if (!body) return { saved: false, reason: 'The body is empty. Ask the user what they want to say.' }
 
-      const body = `Hi ${first},\n\n${middle}\n\nThanks,\n${sender}`
-      const words = body.split(/\s+/).length
-      if (words > MAX_WORDS) {
-        return { saved: false, reason: `That is ${words} words. Keep the email under ${MAX_WORDS}: shorten the body.` }
-      }
-
-      const previous = yield* getState<Draft>(ctx, 'draft')
-      const subject = asString(input.subject) ?? (previous?.to === to ? previous.subject : undefined) ?? DEFAULT_SUBJECT
       const draft: Draft = { to, subject, body, recipientName: input.recipientName, draftedFor: ctx.channel?.inboundText ?? '', createdAt: Date.now() }
       yield* ctx.userState.set('draft', draft)
       return {

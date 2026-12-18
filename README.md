@@ -37,7 +37,7 @@ After a lookup and after each extra-info reply, code appends a numbered menu (co
 
 ## Deterministic parts
 
-Tool results carry a ready-made `message` that the agent shows verbatim. Code writes the lookup summary, the menus, the saved draft shown back to the user, and the sent confirmation, which echoes the exact subject and body. The model writes only the middle of the email, from what the user told it. Code adds the greeting and sign-off, caps the length at 150 words, and keeps the subject steady across edits. The user reads the draft before sending, which is the main check against invented details.
+Tool results carry a ready-made `message` that the agent shows verbatim. Code writes the lookup summary, the menus, the saved draft shown back to the user, and the sent confirmation, which echoes the exact subject and body. The model writes the whole email from what the user told it, guided by the prompt (greeting, sign-off, under 120 words, only the user's facts). Code only checks the recipient, saves exactly what it is given, and shows that saved text back. The user reads the draft before sending, which is the main check against invented details.
 
 ## The send gate
 
