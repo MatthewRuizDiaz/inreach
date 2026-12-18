@@ -1,6 +1,6 @@
 # InReach
 
-Text a name and a company. InReach finds their work email, helps you fill a short template, and sends the email from your own Gmail. It sends only when you text exactly `SEND EMAIL`.
+Text a LinkedIn link (or a name and company). InReach finds their work email, helps you fill a short template, and sends the email from your own Gmail. It sends only when you text exactly `SEND EMAIL`.
 
 Tagline: Take people out of reach and put them in reach.
 
@@ -12,7 +12,7 @@ It replaces the reach that LinkedIn Premium and InMail sell. It does the first m
 sequenceDiagram
   participant U as You (iMessage)
   participant K as Keiki agent
-  participant M as Monid (ContactOut)
+  participant M as Monid (free lookup, Apollo)
   participant C as Composio
   participant G as Your Gmail
   U->>K: Email Jane Doe at Example University
@@ -31,6 +31,10 @@ sequenceDiagram
   K-->>U: Sent to jane.doe@example.edu
 ```
 
+## Deterministic parts
+
+Tool results carry a ready-made `message` that the agent shows verbatim. Code, not the model, writes the lookup summary, the four email templates (the user's own words fill the blanks), and the sent confirmation, which echoes the exact subject and body.
+
 ## The send gate
 
 The model cannot send an email on its own. `sendEmail` takes no arguments and checks these in code, not in the prompt:
@@ -46,7 +50,7 @@ The model cannot send an email on its own. `sendEmail` takes no arguments and ch
 
 1. Install Bun, then `bun install`.
 2. Copy `.env.example` to `.env` and fill in `KEIKI_API_KEY`, `MONID_API_KEY` and `COMPOSIO_API_KEY`. Never commit `.env`.
-3. Fund a Monid wallet (a found email costs about $0.12).
+3. Fund a Monid wallet (a lookup costs at most about $0.03).
 4. Use a Keiki plan that can run agents. Run `bun run sync`.
 5. Open the agent page on Keiki, copy the shared iMessage number and the agent's join code, and text the code to the number first.
 6. The first email asks you to connect Gmail through a Composio sign-in link. Tick the Gmail read and send box, then text `done`.
@@ -66,8 +70,21 @@ Tools run on Keiki's cloud, so both keys are passed as Keiki secrets and read wi
 
 | Endpoint | Used for | Cost |
 | --- | --- | --- |
-| `contactout /v1/people/enrich/work-email` | Find a work email from a name and company, domain or LinkedIn URL | $0.02 per match, plus $0.10 when a work email is returned. A miss is free. |
-| `exa /search` | Optional web search for facts to personalise a draft | about $0.004 |
+| `sft /free/people/enrich` | Free work-email lookup (needs a company domain or LinkedIn URL) | free, 30 a day per workspace, can take about a minute |
+| `apollo /people/match` | Third email source. Its `email_status` is the verification the user sees | $0.026 |
+| `apollo /organizations/enrich` | "company" and "funding" extra info, only when the user asks | $0.026 |
+| `sft /free/linkedin/enrich` | "profile" extra info, only when the user asks | free |
+| `exa /search` | "web" extra info, only when the user asks | about $0.004 |
+
+`findEmail` runs the two email sources at once, waits up to 30 seconds, and tells the user the verified status and any other address a source returned. Apollo's `email_status` is the verification. ContactOut was removed: it was 86% of test spend, and its `/v1/email/verify` returned "out of credits".
+
+## LinkedIn first
+
+A LinkedIn link matches best, so `findEmail` refuses a name-only lookup until the user texts exactly `NO LINKEDIN`. Code checks it, not the model. A refusal does not use up a lookup.
+
+## Demo budget
+
+The demo runs on a limited budget funded by the author. Each person gets 5 lookups and 10 extra-info requests, counted per phone number in code. Only people given the agent's join code can use it.
 
 ## Tested
 
@@ -79,7 +96,8 @@ Tools run on Keiki's cloud, so both keys are passed as Keiki secrets and read wi
 ## Known limits
 
 - **Gmail only.** It uses Composio's Gmail connection. Outlook, Yahoo and iCloud are not supported.
-- **Email lookup is imperfect.** On five university professors with published emails, it returned a usable work email for two and an exact match for one. A miss is free and the agent asks for a LinkedIn link. Corporate lookups are untested at scale.
+- **No email is guaranteed.** Lookups use Monid's free lookup and Apollo. When both miss, the agent says so and suggests another link or a name search.
+- **Hit rate is not measured.** An early test used ContactOut, which is no longer in the agent. The current free lookup plus Apollo setup has been checked on a handful of lookups, not at scale.
 - **Consent screen.** Google's screen is branded Composio and lists extra items such as date of birth. Only the Gmail read and send box is needed. If someone skips it, Composio still reports a successful connection, so InReach runs a read-only Gmail check, detects the refusal, and sends a fresh link. This was tested with a second Google account, including the retry.
 - **First message only.** No reply tracking and no follow-ups. Continue in your inbox.
 - **Shared number.** Keiki's shared line lets the agent reply only after you message it, so it cannot text you first.

@@ -31,6 +31,7 @@ export async function monidRun(
   provider: string,
   endpoint: string,
   input: Record<string, unknown>,
+  maxPolls = MAX_POLLS,
 ): Promise<unknown> {
   const first = await call(apiKey, '/run', { provider, endpoint, input })
   if (!first.ok) throw new Error(`Monid run failed: HTTP ${first.status} ${first.run.message ?? ''}`)
@@ -43,7 +44,7 @@ export async function monidRun(
   const { runId } = first.run
   if (!runId) throw new Error('Monid returned 202 without a runId')
 
-  for (let i = 0; i < MAX_POLLS; i++) {
+  for (let i = 0; i < maxPolls; i++) {
     await new Promise((resolve) => setTimeout(resolve, POLL_MS))
     const poll = await call(apiKey, `/runs/${encodeURIComponent(runId)}`)
     if (!poll.ok) throw new Error(`Monid poll failed: HTTP ${poll.status}`)
@@ -52,5 +53,5 @@ export async function monidRun(
       throw new Error(`Monid run ${poll.run.status}`)
     }
   }
-  throw new Error(`Monid run ${runId} timed out after ${(MAX_POLLS * POLL_MS) / 1000}s`)
+  throw new Error(`Monid run ${runId} timed out after ${(maxPolls * POLL_MS) / 1000}s`)
 }

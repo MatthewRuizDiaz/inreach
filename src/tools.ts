@@ -4,12 +4,21 @@ import { Effect, Schema } from 'effect'
 import { activeGmailAccount, composioExecute, composioUser, gmailConnectLink } from './composio'
 import { monidRun } from './monid'
 
-// Found with POST https://api.monid.ai/v1/discover; see README.
-const WORK_EMAIL = { provider: 'contactout', endpoint: '/v1/people/enrich/work-email' }
+// Endpoint paths were found with Monid's discover/inspect calls; see README.
+const FREE_EMAIL = { provider: 'sft', endpoint: '/free/people/enrich' }
+const APOLLO_PERSON = { provider: 'apollo', endpoint: '/people/match' }
+const APOLLO_COMPANY = { provider: 'apollo', endpoint: '/organizations/enrich' }
+const FREE_LINKEDIN = { provider: 'sft', endpoint: '/free/linkedin/enrich' }
 const WEB = { provider: 'exa', endpoint: '/search' }
 
 const DUPLICATE_WINDOW_MS = 10 * 60_000
 const MAX_TRACKED = 20
+
+/** Demo budget: lookups and extra-info requests each person may run. Enforced in code, not in the prompt. */
+const MAX_LOOKUPS = 5
+const MAX_ENRICHMENTS = 10
+/** The free lookup can take about a minute; wait this long for the slowest source, then go on without it. */
+const LOOKUP_DEADLINE_MS = 30_000
 
 const secret = (name: string, value: string | null) => {
   if (!value) throw new Error(`${name} secret is not set in Keiki`)
@@ -33,15 +42,64 @@ interface Sent {
   at: number
 }
 
+/** The last person looked up, so extra-info requests use code-held facts, not the model's. */
+interface Subject {
+  name: string
+  company?: string
+  domain?: string
+  linkedin?: string
+}
+
 const getState = <T>(ctx: ToolContext, key: string) =>
   Effect.map(ctx.userState.get(key), (value) => value as T | undefined)
 
+const asRecord = (value: unknown): Record<string, unknown> =>
+  value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+
+const asString = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.trim() ? value.trim() : undefined
+
+/** Resolve with the value, or with null if it fails or is not done by the deadline. Never rejects. */
+const settle = <T>(work: Promise<T>, ms: number): Promise<{ value: T | null; error?: string }> =>
+  new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ value: null, error: 'timed out' }), ms)
+    work.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve({ value })
+      },
+      (error) => {
+        clearTimeout(timer)
+        resolve({ value: null, error: String(error) })
+      },
+    )
+  })
+
+const splitName = (fullName: string) => {
+  const parts = fullName.trim().split(/\s+/)
+  return { first: parts[0] ?? '', last: parts.length > 1 ? (parts[parts.length - 1] ?? '') : '' }
+}
+
+const joinList = (items: string[]) =>
+  items.length < 3 ? items.join(' and ') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`
+
+/** The user's whole message must be exactly this to search by name instead of LinkedIn link. */
+const isNoLinkedin = (text: string) => text.trim().toLowerCase().replace(/[.!\s]+$/g, '') === 'no linkedin'
+
+const looksLikeDomain = (value: string) => /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(value)
+
 // ---------------------------------------------------------------------------
+
+interface Candidate {
+  email: string
+  sources: string[]
+  apolloStatus?: string
+}
 
 export const findEmail = defineTool({
   name: 'findEmail',
   description:
-    'Find a person\'s work email with Monid. Give their full name plus company name, company domain or LinkedIn URL (a LinkedIn URL matches best). Use the plain name only: no middle initials, titles or suffixes. A found email costs about $0.12, a miss is free. Returns found:false when there is no match.',
+    'Find a person\'s work email. Give a LinkedIn URL when the user has one: without it, the lookup refuses until the user texts exactly NO LINKEDIN, then give the full name plus company name or company domain. Use the plain name: no middle initials, titles or suffixes. It checks several sources and returns a ready-made `message`: show it to the user exactly as written. Limited to a few lookups per person.',
   input: Schema.Struct({
     fullName: Schema.String,
     company: Schema.optional(Schema.String),
@@ -50,77 +108,224 @@ export const findEmail = defineTool({
   }),
   execute: (input, ctx) =>
     Effect.gen(function* () {
-      const key = secret('MONID_API_KEY', yield* ctx.secrets.get('MONID_API_KEY'))
-      const result = yield* Effect.promise(async () => {
-        const body: Record<string, unknown> = { include: ['work_email'] }
-        if (input.linkedinUrl) body.linkedin_url = input.linkedinUrl
-        else body.full_name = input.fullName
-        if (input.company) body.company = [input.company]
-        if (input.companyDomain) body.company_domain = [input.companyDomain]
-        try {
-          const out = (await monidRun(key, WORK_EMAIL.provider, WORK_EMAIL.endpoint, { body })) as
-            | {
-                profile?: {
-                  full_name?: string
-                  headline?: string
-                  url?: string
-                  work_email?: string[]
-                  email?: string[]
-                  company?: { name?: string }
-                }
-              }
-            | undefined
-          const p = out?.profile
-          const emails = p?.work_email?.length ? p.work_email : (p?.email ?? [])
-          if (!p || emails.length === 0) {
-            return { found: false, reason: p ? 'Profile found but no work email' : 'No match' }
-          }
-          return {
-            found: true,
-            name: p.full_name,
-            headline: p.headline,
-            company: p.company?.name,
-            linkedin: p.url,
-            emails,
-          }
-        } catch (error) {
-          // A 404 means no match and is free; anything else is a real failure.
-          const message = String(error)
-          if (message.includes('HTTP 404')) return { found: false, reason: 'No match' }
-          throw error
+      // LinkedIn links match best, so a name-only lookup needs the user's own typed opt-out, checked here in code.
+      const linkedinGiven = /linkedin\.com\/(in|pub)\//i.test(asString(input.linkedinUrl) ?? '')
+      if (!linkedinGiven && !isNoLinkedin(ctx.channel?.inboundText ?? '')) {
+        return {
+          found: false,
+          needsLinkedin: true,
+          message: `Send ${input.fullName}'s LinkedIn link: it finds the right person far more often. No link? Reply NO LINKEDIN and I will search by name.`,
         }
-      })
-      // Remember which addresses came from the lookup, so drafts can only target those or ones the user typed.
-      if (result.found && 'emails' in result && result.emails) {
-        const known = (yield* getState<string[]>(ctx, 'found')) ?? []
-        yield* ctx.userState.set('found', [...new Set([...result.emails, ...known])].slice(0, 30))
       }
-      return result
+
+      const used = (yield* getState<number>(ctx, 'lookups')) ?? 0
+      if (used >= MAX_LOOKUPS) {
+        return {
+          found: false,
+          limited: true,
+          message: `You have used all ${MAX_LOOKUPS} lookups this demo allows per person.`,
+        }
+      }
+      yield* ctx.userState.set('lookups', used + 1)
+
+      const key = secret('MONID_API_KEY', yield* ctx.secrets.get('MONID_API_KEY'))
+      const { first, last } = splitName(input.fullName)
+      const linkedin = asString(input.linkedinUrl)
+      const company = asString(input.company)
+      const domainInput = asString(input.companyDomain) ?? (company && looksLikeDomain(company) ? company : undefined)
+      const domain = domainInput?.replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/.*$/, '')
+
+      const lookup = yield* Effect.promise(async () => {
+        const freeBody: Record<string, unknown> | null = linkedin
+          ? { url: linkedin }
+          : domain && first && last
+            ? { firstName: first, lastName: last, companyDomain: domain }
+            : null
+
+        const apolloQuery: Record<string, unknown> = {}
+        if (linkedin) apolloQuery.linkedin_url = linkedin
+        if (first) apolloQuery.first_name = first
+        if (last) apolloQuery.last_name = last
+        if (domain) apolloQuery.domain = domain
+        else if (company) apolloQuery.organization_name = company
+
+        const [free, apollo] = await Promise.all([
+          freeBody
+            ? settle(monidRun(key, FREE_EMAIL.provider, FREE_EMAIL.endpoint, { body: freeBody }, 15), LOOKUP_DEADLINE_MS)
+            : Promise.resolve({ value: null, error: 'skipped' }),
+          Object.keys(apolloQuery).length > 0
+            ? settle(
+                monidRun(key, APOLLO_PERSON.provider, APOLLO_PERSON.endpoint, { queryParams: apolloQuery }),
+                LOOKUP_DEADLINE_MS,
+              )
+            : Promise.resolve({ value: null, error: 'skipped' }),
+        ])
+        return { free, apollo }
+      })
+
+      // Collect every address with the sources that returned it.
+      const found = new Map<string, Candidate>()
+      const add = (email: string | undefined, source: string, apolloStatus?: string) => {
+        const e = email?.trim().toLowerCase()
+        if (!e || !e.includes('@')) return
+        const existing = found.get(e) ?? { email: e, sources: [] }
+        if (!existing.sources.includes(source)) existing.sources.push(source)
+        if (apolloStatus) existing.apolloStatus = apolloStatus
+        found.set(e, existing)
+      }
+
+      add(asString(asRecord(lookup.free.value).email), 'free lookup')
+
+      const apolloPerson = asRecord(asRecord(lookup.apollo.value).person)
+      add(asString(apolloPerson.email), 'Apollo', asString(apolloPerson.email_status))
+
+      // What the user can be told about the person, from the best-matching source.
+      const profileName = asString(apolloPerson.name) 
+      const title = asString(apolloPerson.title) 
+      const apolloOrg = asRecord(apolloPerson.organization)
+      const orgName = asString(apolloOrg.name) ?? company
+      const orgDomain = asString(apolloOrg.primary_domain) ?? domain
+      const linkedinUrl = asString(apolloPerson.linkedin_url) ?? linkedin
+
+      const candidates = [...found.values()]
+      // Remember what the lookup returned, so drafts can only target those or ones the user typed.
+      if (candidates.length) {
+        const known = (yield* getState<string[]>(ctx, 'found')) ?? []
+        yield* ctx.userState.set('found', [...new Set([...candidates.map((c) => c.email), ...known])].slice(0, 30))
+        const subject: Subject = { name: profileName ?? input.fullName, company: orgName, domain: orgDomain, linkedin: linkedinUrl }
+        yield* ctx.userState.set('subject', subject)
+      }
+
+      const checked = [
+        lookup.free.error === 'skipped' ? null : 'free lookup',
+        lookup.apollo.error === 'skipped' ? null : 'Apollo',
+      ].filter((x): x is string => x !== null)
+      const answered = [lookup.free.value, lookup.apollo.value].filter((v) => v !== null).length
+
+      if (candidates.length === 0) {
+        const everyoneFailed = answered === 0 && checked.length > 0
+        return {
+          found: false,
+          message: everyoneFailed
+            ? 'The lookup did not respond. Try again in a minute, or send their LinkedIn link.'
+            : 'No work email found. Send their LinkedIn link and I will try once more.',
+        }
+      }
+
+      // Most sources agreeing wins; ties go to the address Apollo verified.
+      candidates.sort(
+        (a, b) =>
+          b.sources.length - a.sources.length ||
+          Number(b.apolloStatus === 'verified') - Number(a.apolloStatus === 'verified'),
+      )
+      const best = candidates[0]!
+      const verified = best.apolloStatus === 'verified'
+      const lines = [
+        `Found ${best.email}${profileName ? ` for ${profileName}` : ''}${title ? `, ${title}` : ''}${orgName ? ` at ${orgName}` : ''}.`,
+        verified
+          ? 'Verified by Apollo: it should accept mail.'
+          : best.apolloStatus
+            ? `Not verified (Apollo status: ${best.apolloStatus}). It may bounce.`
+            : 'Not verified: Apollo had no status for it. It may bounce.',
+      ]
+      for (const other of candidates.slice(1)) lines.push(`Also returned: ${other.email} (${joinList(other.sources)}).`)
+
+      return {
+        found: true,
+        email: best.email,
+        verified,
+        sourcesAgreeing: best.sources.length,
+        sourcesChecked: checked.length,
+        alternatives: candidates.slice(1).map((c) => c.email),
+        name: profileName,
+        title,
+        company: orgName,
+        message: lines.join('\n'),
+      }
     }),
 })
 
-export const background = defineTool({
-  name: 'background',
+// ---------------------------------------------------------------------------
+
+const TOPICS = ['company', 'funding', 'profile', 'web'] as const
+type Topic = (typeof TOPICS)[number]
+
+export const learnMore = defineTool({
+  name: 'learnMore',
   description:
-    'Optional: a quick web search for facts about a person or company to personalise a draft. Returns short excerpts; use only what they actually say.',
-  input: Schema.Struct({ query: Schema.String }),
+    'Extra information about the person last looked up. Run ONLY when the user picks a topic from the offer. Topics: company (size, industry, location, revenue), funding (funding stage and total raised), profile (their public LinkedIn profile), web (a short web search about them, pass a query). Returns a ready-made `message`: show it exactly as written.',
+  input: Schema.Struct({
+    topic: Schema.Literals(TOPICS),
+    query: Schema.optional(Schema.String),
+  }),
   execute: (input, ctx) =>
     Effect.gen(function* () {
+      const subject = yield* getState<Subject>(ctx, 'subject')
+      if (!subject) return { ok: false, message: 'Look someone up first.' }
+
+      const used = (yield* getState<number>(ctx, 'enrichments')) ?? 0
+      if (used >= MAX_ENRICHMENTS) {
+        return { ok: false, message: `You have used all ${MAX_ENRICHMENTS} extra-info requests this demo allows per person.` }
+      }
+      yield* ctx.userState.set('enrichments', used + 1)
+
       const key = secret('MONID_API_KEY', yield* ctx.secrets.get('MONID_API_KEY'))
+      const topic: Topic = input.topic
+
       return yield* Effect.promise(async () => {
-        const out = (await monidRun(key, WEB.provider, WEB.endpoint, {
-          body: { query: input.query, type: 'instant', numResults: 3, contents: { highlights: true } },
-        })) as { results?: { title?: string; url?: string; highlights?: string[] }[] } | undefined
-        return {
-          results: (out?.results ?? []).map((r) => ({
-            title: r.title,
-            url: r.url,
-            excerpt: r.highlights?.join(' ').slice(0, 400),
-          })),
+        try {
+          if (topic === 'company' || topic === 'funding') {
+            const query: Record<string, unknown> = {}
+            if (subject.domain) query.domain = subject.domain
+            else if (subject.company) query.name = subject.company
+            if (Object.keys(query).length === 0) return { ok: false, message: 'I do not know their company.' }
+            const out = asRecord(asRecord(await monidRun(key, APOLLO_COMPANY.provider, APOLLO_COMPANY.endpoint, { queryParams: query })).organization)
+            if (!asString(out.name)) return { ok: false, message: 'No company match found.' }
+            const pick = (label: string, v: unknown) =>
+              v === undefined || v === null || v === '' ? null : `${label}: ${String(v)}`
+            const lines =
+              topic === 'company'
+                ? [
+                    asString(out.name),
+                    pick('Industry', asString(out.industry)),
+                    pick('Employees', out.estimated_num_employees),
+                    pick('Revenue', asString(out.organization_revenue_printed)),
+                    pick('Founded', out.founded_year),
+                    pick('Location', [out.city, out.state, out.country].filter(Boolean).join(', ')),
+                  ]
+                : [
+                    `${asString(out.name)} funding`,
+                    pick('Stage', asString(out.latest_funding_stage)),
+                    pick('Total raised', asString(out.total_funding_printed)),
+                    pick('Latest round', asString(out.latest_funding_round_date)?.slice(0, 10)),
+                  ]
+            const body = lines.filter((l): l is string => !!l)
+            if (topic === 'funding' && body.length === 1) return { ok: true, message: `No funding data on file for ${body[0]!.replace(' funding', '')}.` }
+            return { ok: true, message: body.join('\n') }
+          }
+
+          if (topic === 'profile') {
+            if (!subject.linkedin) return { ok: false, message: 'I need their LinkedIn link for that.' }
+            const out = asRecord(await monidRun(key, FREE_LINKEDIN.provider, FREE_LINKEDIN.endpoint, { body: { url: subject.linkedin } }))
+            const text = JSON.stringify(out)
+            return { ok: true, message: `Public LinkedIn profile (raw, use only what it says): ${text.slice(0, 1200)}` }
+          }
+
+          const q = asString(input.query) ?? `${subject.name} ${subject.company ?? ''}`.trim()
+          const out = (await monidRun(key, WEB.provider, WEB.endpoint, {
+            body: { query: q, type: 'instant', numResults: 3, contents: { highlights: true } },
+          })) as { results?: { title?: string; url?: string; highlights?: string[] }[] } | undefined
+          const items = (out?.results ?? []).map((r) => `${r.title ?? ''} (${r.url ?? ''}): ${(r.highlights ?? []).join(' ').slice(0, 300)}`)
+          return { ok: true, message: items.length ? items.join('\n') : 'Nothing useful found.' }
+        } catch (error) {
+          // A miss from a provider is often free; do not guess, just say it failed.
+          return { ok: false, message: `That lookup failed: ${String(error).slice(0, 100)}` }
         }
       })
     }),
 })
+
+// ---------------------------------------------------------------------------
 
 export const connectGmail = defineTool({
   name: 'connectGmail',
@@ -153,15 +358,68 @@ export const connectGmail = defineTool({
     }),
 })
 
+// ---------------------------------------------------------------------------
+// Drafts are built by code from the user's own words. The model supplies the blanks, never the sentences around them.
+
+interface Template {
+  subject: string
+  fields: Record<string, string>
+  build: (v: Record<string, string>, first: string) => string
+}
+
+const TEMPLATES: Record<number, Template> = {
+  1: {
+    subject: 'Quick hello',
+    fields: {
+      opener: 'one specific opener: what prompted you to write',
+      why: 'why they would care to talk to you, one sentence',
+      question: 'a small question they can answer in a line',
+    },
+    build: (v, first) => `Hi ${first},\n\n${v.opener}\n\n${v.why}\n\n${v.question}`,
+  },
+  2: {
+    subject: 'Could I ask for your advice?',
+    fields: {
+      who: 'who you are, one line',
+      working: 'what you are working on or trying to decide',
+      question: 'your specific question',
+    },
+    build: (v, first) =>
+      `Hi ${first},\n\nI am ${v.who}\n\n${v.working}\n\nCould I get 15 minutes, or even a few lines by email, on ${v.question}`,
+  },
+  3: {
+    subject: 'A quick idea',
+    fields: {
+      offer: 'what you offer, one line',
+      result: 'the result it gives people like them',
+      proof: 'one proof point',
+    },
+    build: (v, first) => `Hi ${first},\n\n${v.offer}\n\n${v.result}\n\n${v.proof}\n\nWorth a short call?`,
+  },
+  4: {
+    subject: 'Could you point me to the right person?',
+    fields: {
+      who: 'who you are and why you are writing',
+      target: 'the person or role you hope to reach',
+    },
+    build: (v, first) =>
+      `Hi ${first},\n\n${v.who}\n\nI am hoping to reach ${v.target}\n\nWould you be willing to introduce me, or point me to the right person?`,
+  },
+}
+
+const MAX_WORDS = 120
+
 export const draftEmail = defineTool({
   name: 'draftEmail',
   description:
-    'Save a draft email. This does NOT send it. Call it again with the new text whenever the user asks for changes. After saving, show the full draft and ask if they want to send it.',
+    'Save a draft email built from a fixed template and the user\'s own words. This does NOT send it. template: 1 conversation, 2 advice or 15 minutes, 3 pitch, 4 intro. blanks: one entry per blank, using the user\'s own words. Call it again with the new blanks whenever the user asks for changes. Returns `message`: show it to the user exactly as written, character for character.',
   input: Schema.Struct({
     to: Schema.String,
     recipientName: Schema.String,
-    subject: Schema.String,
-    body: Schema.String,
+    senderName: Schema.String,
+    template: Schema.Number,
+    blanks: Schema.Record(Schema.String, Schema.String),
+    subject: Schema.optional(Schema.String),
   }),
   execute: (input, ctx) =>
     Effect.gen(function* () {
@@ -172,9 +430,30 @@ export const draftEmail = defineTool({
       if (!found.includes(to) && !typed) {
         return { saved: false, reason: 'That address did not come from findEmail or the user. Look the person up first.' }
       }
-      const draft: Draft = { ...input, to, draftedFor: ctx.channel?.inboundText ?? '', createdAt: Date.now() }
+
+      const template = TEMPLATES[input.template]
+      if (!template) return { saved: false, reason: 'template must be 1, 2, 3 or 4.' }
+      const missing = Object.entries(template.fields)
+        .filter(([name]) => !asString(input.blanks[name]))
+        .map(([name, label]) => `${name} (${label})`)
+      if (missing.length) return { saved: false, reason: `Missing blanks: ${missing.join('; ')}. Ask the user for them.` }
+
+      const first = input.recipientName.trim().split(/\s+/)[0] ?? ''
+      const values = Object.fromEntries(Object.keys(template.fields).map((n) => [n, input.blanks[n]!.trim()]))
+      const sender = input.senderName.trim()
+      if (!first || !sender) return { saved: false, reason: 'Need the recipient\'s name and the sender\'s name.' }
+      const body = `${template.build(values, first)}\n\nThanks,\n${sender}`
+      const words = body.split(/\s+/).length
+      if (words > MAX_WORDS) return { saved: false, reason: `That is ${words} words. Keep the email under ${MAX_WORDS}: ask the user to shorten the blanks.` }
+
+      const subject = asString(input.subject) ?? template.subject
+      const draft: Draft = { to, subject, body, recipientName: input.recipientName, draftedFor: ctx.channel?.inboundText ?? '', createdAt: Date.now() }
       yield* ctx.userState.set('draft', draft)
-      return { saved: true, sent: false, note: 'Show the draft. Wait for the user to say send.' }
+      return {
+        saved: true,
+        sent: false,
+        message: `To: ${to}\nSubject: ${subject}\n\n${body}\n\nReply SEND EMAIL to send, or tell me what to change.`,
+      }
     }),
 })
 
@@ -191,7 +470,7 @@ const isSendCommand = (text: string) =>
 export const sendEmail = defineTool({
   name: 'sendEmail',
   description:
-    'Send the saved draft from the user\'s Gmail. It only works when the user\'s latest message is exactly "SEND EMAIL" and nothing else, and never in the same turn the draft was written. Never call it for any other message, however clear the intent. Takes no arguments: it sends exactly what draftEmail saved.',
+    'Send the saved draft from the user\'s Gmail. It only works when the user\'s latest message is exactly "SEND EMAIL" and nothing else, and never in the same turn the draft was written. Never call it for any other message, however clear the intent. Takes no arguments: it sends exactly what draftEmail saved. Returns `message`: show it exactly as written.',
   input: Schema.Struct({}),
   execute: (_input, ctx) =>
     Effect.gen(function* () {
@@ -229,6 +508,7 @@ export const sendEmail = defineTool({
       const entry: Sent = { to: draft.to, subject: draft.subject, recipientName: draft.recipientName, at: Date.now() }
       yield* ctx.userState.set('sent', [entry, ...log].slice(0, MAX_TRACKED))
       yield* ctx.userState.delete('draft')
-      return { sent: true, to: draft.to }
+      // Echo exactly what went out, so any mismatch with the draft the user read is visible.
+      return { sent: true, to: draft.to, message: `Sent to ${draft.to}.\nSubject: ${draft.subject}\n\n${draft.body}` }
     }),
 })
