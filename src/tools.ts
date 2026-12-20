@@ -442,6 +442,12 @@ export const draftEmail = defineTool({
   }),
   execute: (input, ctx) =>
     Effect.gen(function* () {
+      // A SEND EMAIL message is never a draft request. Saving a draft on it would record the send command
+      // as the draft's own message, and sendEmail would then refuse every later SEND EMAIL.
+      if (isSendCommand(ctx.channel?.inboundText ?? '')) {
+        return { saved: false, reason: 'The user texted SEND EMAIL. That is never a draft request. Call sendEmail instead.' }
+      }
+
       // The recipient must come from the lookup or be typed by the user; the model cannot pick an address.
       const to = input.to.trim().toLowerCase()
       const found = ((yield* getState<string[]>(ctx, 'found')) ?? []).map((e) => e.toLowerCase())
